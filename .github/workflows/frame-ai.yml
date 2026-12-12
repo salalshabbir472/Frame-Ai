@@ -40,7 +40,7 @@ jobs:
             libxfixes3 libxcomposite1 libxdamage1 libgbm-dev libcups2
           fc-cache -f
 
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt yt-dlp
 
       # TTS audio + saved scripts survive between runs (a quota wall resumes cheaply)
       - uses: actions/cache/restore@v4
