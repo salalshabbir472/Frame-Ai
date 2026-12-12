@@ -663,6 +663,13 @@ def main():
                medium_models=csv(probe.medium_models)),
         TTS(tts_keys, probe.tts_rpm, probe.max_wait, cloud))
 
+    # one backend, one run: translate jobs are picked up here too, then the videos waiting to be built
+    try:
+        import translate_runner
+        translate_runner.run_waiting(dr, svc.gem, svc.tts, gcfg, root_id, T0 + MAX_MIN * 60)
+    except Exception:  # noqa: BLE001 - translation trouble must not stop video building
+        log.exception("translate jobs failed")
+
     sheet = lambda n: (dr.find(n, cfg_dir, SHEET) or {}).get("id")      # noqa: E731
     pid = sheet("Projects")
     if not pid:

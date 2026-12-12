@@ -1,13 +1,12 @@
 """Runs the frontend's translate jobs: Drive  Frame AI/Translate/tr-*.json  (status Waiting)."""
-import json, logging, os, shutil, subprocess, sys, time
+import json, logging, re, shutil, subprocess, time
 from pathlib import Path
 
-from drive_runner import Drive, FOLDER, ex, esc, global_cfg, only_fields, klist, safe_name   # first: it sets up env
 from google.genai import types
 from googleapiclient.http import MediaInMemoryUpload
-from config import VideoConfig, csv
-from gemini_client import Gemini, QuotaExhausted
-from tts import TTS, TTS_CACHE, cache_key
+from config import VideoConfig
+from gemini_client import QuotaExhausted
+from tts import TTS_CACHE, cache_key
 
 log = logging.getLogger("translate")
 NAMES = dict(ur="Urdu", hi="Hindi", en="English", ar="Arabic", es="Spanish", fr="French", de="German",
@@ -208,7 +207,7 @@ def meta_text(gem, job, lang):
 def save(dr, fid, job):
     job["updated"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
     body = MediaInMemoryUpload(json.dumps(job, ensure_ascii=False, indent=2).encode(), mimetype="application/json")
-    ex(dr.d.files().update(fileId=fid, media_body=body, fields="id"))
+    dr.d.files().update(fileId=fid, media_body=body, fields="id").execute(num_retries=5)
 
 
 def run_job(dr, gem, tts, models, job, folder):
@@ -237,7 +236,7 @@ def run_job(dr, gem, tts, models, job, folder):
             part.mkdir()
             final = part / "final.mp4"
             srt = render(gem, tts, cfg, job, src, segs, lang, banner, part, final, (w, h))
-            base = f"{safe_name(name)} [{lang}]"
+            base = f"{re.sub(r'[\\/:*?"<>|]+', " ", name).strip()[:120]} [{lang}]"
             job["outputs"].append(dict(name=base, link=dr.upload(final, base + ".mp4", dest)))
             if job["captions"].get("srt") and job["captions"]["mode"] != "off" and srt:
                 (part / "c.srt").write_text(srt, encoding="utf-8")
@@ -248,48 +247,32 @@ def run_job(dr, gem, tts, models, job, folder):
     shutil.rmtree(work, ignore_errors=True)
 
 
-def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    t0, dr = time.time(), Drive()
-    root = os.environ.get("FRAME_ROOT_ID") or (dr.find("Frame AI", mime=FOLDER) or {}).get("id")
-    if not root:
-        sys.exit("Folder 'Frame AI' not visible")
-    folder = (dr.find("Translate", root, FOLDER) or {}).get("id")
+def run_waiting(dr, gem, tts, models, root, deadline):
+    """Called by drive_runner: finish every waiting translate job before new videos are built."""
+    folder = (dr.find("Translate", root, "application/vnd.google-apps.folder") or {}).get("id")
     if not folder:
-        return log.info("No Translate folder yet, nothing to do")
-    q = f"'{esc(folder)}' in parents and mimeType='application/json' and trashed=false"
-    files = ex(dr.d.files().list(q=q, orderBy="modifiedTime", pageSize=200, fields="files(id,name)")).get("files", [])
-    jobs = [(f["id"], dr.read_json(f["id"])) for f in files if f["name"].startswith("tr-")]
-    jobs = [(i, j) for i, j in jobs if j.get("status") in ("Waiting", "In Process")]   # In Process = a run that died
-    if not jobs:
-        return log.info("No waiting jobs")
-    g = dr.read_json(dr.find("frame_config.json", dr.find("Application Config", root, FOLDER)["id"])["id"])
-    keys = g.get("keys") or {}
-    gem_keys = klist(keys.get("gemini"))
-    tts_keys = klist(keys.get("tts")) or gem_keys
-    for k in set(gem_keys + tts_keys):
-        print(f"::add-mask::{k}")
-    models = only_fields(global_cfg(g))
-    p = VideoConfig(topic="probe", **models)
-    gem = Gemini(gem_keys, csv(p.light_models), csv(p.code_models), p.rpm, p.max_wait, medium_models=csv(p.medium_models))
-    tts = TTS(tts_keys, p.tts_rpm, p.max_wait, [])
-    for fid, job in jobs:
-        if time.time() - t0 > 300 * 60:
-            break
-        job.update(status="In Process", error="")
-        save(dr, fid, job)
+        return
+    q = f"'{folder}' in parents and mimeType='application/json' and trashed=false"
+    files = dr.d.files().list(q=q, orderBy="modifiedTime", pageSize=200, fields="files(id,name)").execute(num_retries=5).get("files", [])
+    for f in files:
+        if not f["name"].startswith("tr-") or time.time() > deadline:
+            continue
+        job = {}
         try:
+            job = dr.read_json(f["id"])
+            if job.get("status") not in ("Waiting", "In Process"):     # In Process = an earlier run died on it
+                continue
+            job.update(status="In Process", error="")
+            save(dr, f["id"], job)
             run_job(dr, gem, tts, models, job, folder)
             job["status"] = "Completed"
         except QuotaExhausted:
             job.update(status="Waiting", error="API quota used up; it will continue on the next run.")
-            save(dr, fid, job)
-            break
+            save(dr, f["id"], job)
+            return
         except Exception as e:  # noqa: BLE001 - one broken job must not stop the others
-            log.exception("job %s failed", job["id"])
+            log.exception("translate job %s failed", f["name"])
+            if not job:          # could not even read it: leave the file as it is
+                continue
             job.update(status="Failed", error=str(e)[:400])
-        save(dr, fid, job)
-
-
-if __name__ == "__main__":
-    main()
+        save(dr, f["id"], job)
