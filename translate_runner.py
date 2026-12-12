@@ -236,7 +236,8 @@ def run_job(dr, gem, tts, models, job, folder):
             part.mkdir()
             final = part / "final.mp4"
             srt = render(gem, tts, cfg, job, src, segs, lang, banner, part, final, (w, h))
-            base = f"{re.sub(r'[\\/:*?"<>|]+', " ", name).strip()[:120]} [{lang}]"
+            clean = re.sub(r'[\\/:*?"<>|]+', " ", name).strip()[:120]
+            base = f"{clean} [{lang}]"
             job["outputs"].append(dict(name=base, link=dr.upload(final, base + ".mp4", dest)))
             if job["captions"].get("srt") and job["captions"]["mode"] != "off" and srt:
                 (part / "c.srt").write_text(srt, encoding="utf-8")
