@@ -43,6 +43,9 @@ TASKS = {
     "spec": "medium",     # stage 4: animation plan pinned to sentences
     "route": "medium",    # stage 4b: Remotion or Manim for each scene
     "analyze": "light",   # stage 3: concepts / key points
+    "diarize": "medium",       # auto-dub: who says what, with real timestamps (audio input)
+    "vision": "medium",        # auto-dub: which speaker is the visible person (video input)
+    "dub_translate": "medium", # auto-dub: dialogue translation / shortening
 }
 
 # fallback order between tiers

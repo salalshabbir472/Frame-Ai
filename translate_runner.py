@@ -228,6 +228,8 @@ def run_job(dr, gem, tts, models, job, folder):
                                             "tts_style": vo.get("tone", ""), "tts_engine": "gemini"})
     dest = dr.folder(job["id"], folder)
     job["outputs"] = []
+    if (job.get("autodub") or {}).get("enabled"):      # multi-speaker dub: one voice per character, original timeline kept
+        return run_autodub(dr, gem, tts, models, job, src, work, dest)
     for lang in job["languages"]:
         meta = meta_text(gem, job, lang)
         banner = (meta.get("banner") or job["banner"]["text"]) if job["banner"].get("enabled") else ""
@@ -245,6 +247,29 @@ def run_job(dr, gem, tts, models, job, folder):
         if meta:
             (work / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
             job["outputs"].append(dict(name=f"Title and text [{lang}]", link=dr.upload(work / "meta.json", f"meta [{lang}].json", dest)))
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def run_autodub(dr, gem, tts, models, job, src, work, dest):
+    """job.autodub.enabled: see autodub.py. Uploads the dubbed video, .srt, master JSON and the review report."""
+    import autodub
+    opts = autodub.job_options(job)
+    title = re.sub(r'[\\/:*?"<>|]+', " ", job["video"]["title"]).strip()[:120]
+    notes = []
+    for lang in job["languages"]:
+        aw = work / f"autodub-{lang}"
+        final = aw / "final.mp4"
+        res = autodub.dub_video(gem, tts, src, aw / "work", final, lang, models=models, **opts)
+        base = f"{title} [{lang}]"
+        job["outputs"].append(dict(name=base, link=dr.upload(res["final"], base + ".mp4", dest)))
+        if job.get("captions", {}).get("srt") and job["captions"].get("mode") != "off":
+            job["outputs"].append(dict(name=base + " .srt", link=dr.upload(res["srt"], base + ".srt", dest)))
+        job["outputs"].append(dict(name=f"Master JSON [{lang}]", link=dr.upload(res["master"], f"{title} master [{lang}].json", dest)))
+        job["outputs"].append(dict(name=f"Review report [{lang}]", link=dr.upload(res["report"], f"{title} review [{lang}].json", dest)))
+        s = res["summary"]
+        notes.append(f"{lang}: {s['spoken']}/{s['segments']} lines, {s['characters']} characters, {s['needs_review']} to review"
+                     + (f", {len(s['failed'])} FAILED" if s["failed"] else ""))
+    job["autodubSummary"] = " | ".join(notes)[:400]     # extra field; the frontend may ignore it, `error` stays for real errors
     shutil.rmtree(work, ignore_errors=True)
 
 
