@@ -1,5 +1,5 @@
 """Runs the frontend's translate jobs: Drive  Frame AI/Translate/tr-*.json  (status Waiting)."""
-import json, logging, re, shutil, subprocess, time
+import hashlib, json, logging, re, shutil, subprocess, time, zipfile
 from pathlib import Path
 
 from google.genai import types
@@ -228,8 +228,8 @@ def run_job(dr, gem, tts, models, job, folder):
                                             "tts_style": vo.get("tone", ""), "tts_engine": "gemini"})
     dest = dr.folder(job["id"], folder)
     job["outputs"] = []
-    if (job.get("autodub") or {}).get("enabled"):      # multi-speaker dub: one voice per character, original timeline kept
-        return run_autodub(dr, gem, tts, models, job, src, work, dest)
+    if (job.get("autodub") or {}).get("enabled") and vo.get("enabled", True):   # multi-speaker dub: one voice per character
+        return run_autodub(dr, gem, tts, models, job, src, work, dest, dur)
     for lang in job["languages"]:
         meta = meta_text(gem, job, lang)
         banner = (meta.get("banner") or job["banner"]["text"]) if job["banner"].get("enabled") else ""
@@ -250,26 +250,138 @@ def run_job(dr, gem, tts, models, job, folder):
     shutil.rmtree(work, ignore_errors=True)
 
 
-def run_autodub(dr, gem, tts, models, job, src, work, dest):
-    """job.autodub.enabled: see autodub.py. Uploads the dubbed video, .srt, master JSON and the review report."""
+def dub_targets(job, dur):
+    """[(key, output name, cuts, ranges)]. cuts = slices to cut out and join before dubbing ([] = keep the whole video);
+    ranges = the only times to dub in a whole video ([] = everything). `key` names the saved analysis and the user's
+    corrections: it changes when the source or the cuts change, so old corrections never land on the wrong lines."""
+    v = job["video"]
+    whole = not job.get("parts") or job.get("output", "merge") == "full"
+    for name, segs in plan(job, dur):
+        chosen = [(s, e) for s, e, translate in segs if translate]
+        cuts = [] if whole else chosen
+        ranges = chosen if whole and any(not t for _, _, t in segs) else []
+        ident = [v.get("fileId") or v.get("youtubeId"), [[round(s, 1), round(e, 1)] for s, e in cuts]]
+        yield hashlib.md5(json.dumps(ident).encode()).hexdigest()[:10], name, cuts, ranges
+
+
+def cut_source(src, cuts, folder, job):
+    folder.mkdir(parents=True, exist_ok=True)
+    names = []
+    for i, (s, e) in enumerate(cuts):
+        p = folder / f"c{i:03}.mp4"
+        piece(src, s, e, p, job)
+        names.append(p.name)
+    (folder / "list.txt").write_text("".join(f"file '{n}'\n" for n in names))
+    sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "joined.mp4"], cwd=folder)
+    return (folder / "joined.mp4").resolve()
+
+
+def lang_edits(job, key, lang):
+    """The frontend's corrections for one output and one language, in the shape of autodub's edits.json."""
+    e = ((job.get("autodub") or {}).get("edits") or {}).get(key) or {}
+    out = {k: e[k] for k in ("characters", "merge") if e.get(k)}
+    lines = {sid: dict(v) for sid, v in (e.get("dialogues") or {}).items()}
+    for sid, text in ((e.get("text") or {}).get(lang) or {}).items():
+        if str(text).strip():
+            lines.setdefault(sid, {})["translated_text"] = str(text).strip()
+    if lines:
+        out["dialogues"] = lines
+    return out
+
+
+def restore_state(dr, dest, name, folder) -> bool:
+    """Every run starts on a clean machine: bring back the analysis JSON of an earlier run from Drive."""
+    old = dr.find(name, dest)
+    if not old:
+        return False
+    z = folder.parent / name
+    dr.download(old["id"], z)
+    with zipfile.ZipFile(z) as f:
+        f.extractall(folder)
+    z.unlink()
+    return True
+
+
+def save_state(dr, dest, name, folder):
+    files = [p for p in folder.rglob("*.json") if p.name not in ("edits.json", "status.json")]
+    if not files:
+        return
+    z = folder.parent / name
+    try:
+        with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
+            for p in files:
+                f.write(p, p.relative_to(folder))
+        dr.upload(z, name, dest)
+    except Exception:  # noqa: BLE001 - runs inside `finally`: must not hide the real error (e.g. a quota wall)
+        log.exception("could not save the dub analysis")
+
+
+def dress(job, res, banner):
+    """Burn the captions / title strip into an auto-dubbed video, same look as the single-narrator path."""
+    final, c = Path(res["final"]), job.get("captions") or {}
+    if not (banner or (c.get("burnIn") and c.get("mode") != "off")):
+        return final
+    m = json.loads(Path(res["master"]).read_text(encoding="utf-8"))
+    cues = [(d["start"], d["start"] + max(d.get("audio_duration") or 0, d["end"] - d["start"]),
+             d["translated_text"] if c.get("mode") != "bilingual" else f"{d['original_text']}\n{d['translated_text']}")
+            for d in m["dialogues"] if d["kind"] == "speech" and d.get("translated_text") and not d.get("deleted")]
+    w, h = m["video"]["width"] // 2 * 2, m["video"]["height"] // 2 * 2
+    write_ass(final.parent / "text.ass", job, cues, banner, length(final), w, h)
+    sh(["ffmpeg", "-y", "-i", final.name, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,ass=text.ass", "-c:v", "libx264",
+        "-preset", "veryfast", "-crf", "20", "-c:a", "copy", "burned.mp4"], cwd=final.parent)
+    return final.parent / "burned.mp4"
+
+
+def run_autodub(dr, gem, tts, models, job, src, work, dest, dur):
+    """job.autodub.enabled: see autodub.py. Uploads the dubbed video(s), .srt, master JSON and the review report."""
     import autodub
     opts = autodub.job_options(job)
-    title = re.sub(r'[\\/:*?"<>|]+', " ", job["video"]["title"]).strip()[:120]
-    notes = []
-    for lang in job["languages"]:
-        aw = work / f"autodub-{lang}"
-        final = aw / "final.mp4"
-        res = autodub.dub_video(gem, tts, src, aw / "work", final, lang, models=models, **opts)
-        base = f"{title} [{lang}]"
-        job["outputs"].append(dict(name=base, link=dr.upload(res["final"], base + ".mp4", dest)))
-        if job.get("captions", {}).get("srt") and job["captions"].get("mode") != "off":
-            job["outputs"].append(dict(name=base + " .srt", link=dr.upload(res["srt"], base + ".srt", dest)))
-        job["outputs"].append(dict(name=f"Master JSON [{lang}]", link=dr.upload(res["master"], f"{title} master [{lang}].json", dest)))
-        job["outputs"].append(dict(name=f"Review report [{lang}]", link=dr.upload(res["report"], f"{title} review [{lang}].json", dest)))
-        s = res["summary"]
-        notes.append(f"{lang}: {s['spoken']}/{s['segments']} lines, {s['characters']} characters, {s['needs_review']} to review"
-                     + (f", {len(s['failed'])} FAILED" if s["failed"] else ""))
-    job["autodubSummary"] = " | ".join(notes)[:400]     # extra field; the frontend may ignore it, `error` stays for real errors
+    job.pop("autodubSummary", None)
+    safe = lambda t: re.sub(r'[\\/:*?"<>|]+', " ", t).strip()[:120]      # noqa: E731
+    saved_edits = (job.get("autodub") or {}).get("edits") or {}
+    metas = {lang: meta_text(gem, job, lang) for lang in job["languages"]}
+    notes, made = [], 0
+    for key, name, cuts, ranges in dub_targets(job, dur):
+        aw = work / f"autodub-{key}"           # one analysis for all languages: same characters, ids and voices
+        aw.mkdir(parents=True, exist_ok=True)
+        state = f"dub-state {key}.zip"
+        if not restore_state(dr, dest, state, aw) and saved_edits.get(key):
+            raise RuntimeError("The saved dub analysis is missing from Drive, so your corrections cannot be matched to "
+                               "lines. Press 'Discard corrections' and send the job again.")
+        clip = cut_source(src, cuts, work / f"cut-{key}", job) if cuts else src
+        for lang in job["languages"]:
+            (aw / "edits.json").unlink(missing_ok=True)      # the job is the only source of corrections
+            final = work / f"out-{key}-{lang}" / "final.mp4"
+            try:
+                res = autodub.dub_video(gem, tts, clip, aw, final, lang, models=models,
+                                        **{**opts, "edits": lang_edits(job, key, lang), "ranges": ranges})
+            except autodub.NoSpeech as e:
+                notes.append(f"{safe(name)}: {e}")
+                break
+            finally:
+                save_state(dr, dest, state, aw)
+            made += 1
+            banner = ((metas[lang].get("banner") or job["banner"]["text"])
+                      if (job.get("banner") or {}).get("enabled") else "")
+            base = f"{safe(name)} [{lang}]"
+            job["outputs"].append(dict(name=base, link=dr.upload(dress(job, res, banner), base + ".mp4", dest)))
+            if job.get("captions", {}).get("srt") and job["captions"].get("mode") != "off":
+                job["outputs"].append(dict(name=base + " .srt", link=dr.upload(res["srt"], base + ".srt", dest)))
+            for kind, label in (("master", "Master JSON"), ("report", "Review report")):
+                job["outputs"].append(dict(
+                    name=f"{label}: {base}", kind=kind, key=key, lang=lang,
+                    link=dr.upload(res[kind], f"{safe(name)} {kind} [{lang}].json", dest)))
+            s = res["summary"]
+            notes.append(f"{base}: {s['spoken']}/{s['segments']} lines, {s['characters']} characters, {s['needs_review']} to review"
+                         + (f", {len(s['failed'])} FAILED" if s["failed"] else ""))
+    if not made:
+        raise RuntimeError(" | ".join(notes)[:400] or "nothing to dub")
+    for lang, meta in metas.items():
+        if meta:
+            f = work / "meta.json"
+            f.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            job["outputs"].append(dict(name=f"Title and text [{lang}]", link=dr.upload(f, f"meta [{lang}].json", dest)))
+    job["autodubSummary"] = " | ".join(notes)[:400]     # shown by the frontend; `error` stays for real errors
     shutil.rmtree(work, ignore_errors=True)
 
 

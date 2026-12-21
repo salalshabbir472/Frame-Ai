@@ -61,6 +61,7 @@ DEFAULTS = dict(
     bilingual_srt=False,
     name_characters=True,
     edits={},               # same shape as edits.json; wins over the file
+    ranges=[],              # [(start, end)] seconds: dub only speech inside these; [] = the whole video
 )
 
 
@@ -259,6 +260,13 @@ def dub_video(gem, tts, src, work, final, target, models=None, on_stage=None, **
     # user edits: file + options. If the transcript was regenerated, move the edits to the new segment ids first.
     edits = merge_edits(load_json(work / "edits.json", {}), opts["edits"])
     dialogues = build_dialogues(transcript, base_chars)
+    if opts["ranges"]:      # lines outside the chosen clips keep their original sound and get no caption
+        for d in dialogues:
+            mid = (d["start"] + d["end"]) / 2
+            if d["kind"] == "speech" and not any(s <= mid < e for s, e in opts["ranges"]):
+                d.update(kind="outside_clips", translation_status="not_needed", tts_status="not_needed")
+        if not any(d["kind"] == "speech" for d in dialogues):
+            raise NoSpeech("No speech was found inside the chosen clips.")
     prev = load_json(work / f"master_{tcode}.json")
     version = (prev or {}).get("analysis_version", 0)
     tsig = sig([(d["start"], d["end"], d["speaker_id"], d["original_text"]) for d in dialogues])
@@ -346,8 +354,8 @@ def job_options(job: dict) -> dict:
     o = dict(glossary=job.get("glossary") or "", notes=job.get("notes") or "", wording=vo.get("wording") or "everyday",
              original="remove" if vo.get("original") == "remove" else "duck", duck_percent=vo.get("duckPercent", DEFAULTS["duck_percent"]),
              bilingual_srt=cap.get("mode") == "bilingual")
-    if vo.get("timing") == "shorten":
-        o["max_tempo"] = 1.3
+    if vo.get("timing") == "fit":      # "speak a bit faster": never reword the line
+        o["shorten"] = False
     for k in ("vision", "voice_map", "max_tempo", "max_extend", "shorten", "source", "edits", "name_characters"):
         if k in ad:
             o[k] = ad[k]
