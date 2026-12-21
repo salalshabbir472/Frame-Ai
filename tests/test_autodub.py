@@ -371,6 +371,68 @@ def test_options_are_validated():
     assert autodub.job_options({"voice": {"original": "remove"}, "autodub": {"voiceMap": {"CHAR_001": "Kore"}}})["voice_map"] == {"CHAR_001": "Kore"}
 
 
+# --------------------------------------------------------------------------- #
+# the Drive job flow the frontend uses (translate_runner), with a folder standing in for Drive
+# --------------------------------------------------------------------------- #
+class FakeDrive:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def find(self, name, parent=None, mime=None):
+        return {"id": name} if (self.root / name).exists() else None
+
+    def download(self, file_id, path):
+        shutil.copy(self.root / file_id, path)
+
+    def upload(self, path, name, parent):
+        shutil.copy(path, self.root / name)
+        return f"https://drive.google.com/file/d/{name}/view"
+
+
+def test_frontend_job_clips_captions_and_corrections_survive_a_fresh_run():
+    if not HAVE_FFMPEG:
+        return
+    import translate_runner as tr
+    with tempfile.TemporaryDirectory() as tmp:
+        src = setup(tmp)
+        src = src.resolve()
+        drive, gem, tts = FakeDrive(Path(tmp) / "drive"), FakeGem(), FakeTTS()
+        job = dict(video=dict(title="Demo", fileId="f1"), languages=["ur"], parts=[dict(start=0, end=10)], output="full",
+                   voice=dict(enabled=True, timing="fit", original="duck", duckPercent=12),
+                   captions=dict(mode="translated", burnIn=True, srt=True, position="bottom", size="medium"),
+                   banner=dict(enabled=True, text="Hello", color="#4560e6", start=0, seconds=0), metadata={},
+                   autodub=dict(enabled=True, edits={}))
+
+        def run():
+            job["outputs"] = []
+            work = Path(tmp) / "work"
+            shutil.rmtree(work, ignore_errors=True)               # like a new GitHub Actions machine
+            work.mkdir()
+            tr.run_autodub(drive, gem, tts, {}, job, src, work, "dest", 20.0)
+            out = next(o for o in job["outputs"] if o.get("kind") == "master")
+            name = out["link"].split("/d/")[1].rsplit("/view", 1)[0]
+            return out, json.loads((drive.root / name).read_text(encoding="utf-8"))
+
+        out, master = run()
+        speech = [d for d in master["dialogues"] if d["kind"] == "speech"]
+        assert len(speech) == 2 and max(d["start"] for d in speech) < 10          # only the lines inside the clip
+        assert (drive.root / "Demo [ur].mp4").exists()
+
+        asked = gem.calls.count("diarize")
+        job["autodub"]["edits"] = {out["key"]: {"characters": {"CHAR_001": {"voice": "Sulafat"}},
+                                                "text": {"ur": {speech[0]["segment_id"]: "my own line"}}}}
+        _, again = run()
+        assert gem.calls.count("diarize") == asked                                # analysis came back from Drive
+        assert again["dialogues"][0]["translated_text"] == "my own line"
+        assert ("Sulafat", "my own line") in tts.calls
+
+        job.update(output="separate", autodub=dict(enabled=True, edits={}))       # the clip is cut out, then dubbed
+        job["parts"] = [dict(start=0, end=10, title="First")]
+        _, cut = run()
+        assert abs(cut["video"]["duration"] - 10) < 0.3 and (drive.root / "First [ur].mp4").exists()
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):
