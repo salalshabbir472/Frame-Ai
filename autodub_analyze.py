@@ -25,6 +25,7 @@ from autodub_models import (OFF_SCREEN, ON_SCREEN, THRESH_AUTO, THRESH_REVIEW, U
                             SpeakerInfo, VisualVerdict, mapping_status, norm_speaker, plan_chunks, silent_fraction,
                             validate_items)
 from config import cached, run
+from dub_lang import NAMES, code_of, script_rule, wrong_script
 from gemini_client import QuotaExhausted
 from media import silence_intervals
 
@@ -77,11 +78,15 @@ def chunk_mp3(src, s, e, out: Path):
 # --------------------------------------------------------------------------- #
 # 1. diarized transcript
 # --------------------------------------------------------------------------- #
-def _diarize_prompt(dur, roster, lang_hint):
+def _diarize_prompt(dur, roster, lang_hint, earlier=""):
     known = json.dumps(list(roster.values()), ensure_ascii=False) if roster else "none yet"
     return (
         f"This audio is {dur:.1f} seconds long. Transcribe ALL spoken dialogue exactly as spoken, in its original language "
         f"({lang_hint or 'detect it'}), and say who speaks each line. Do NOT translate.\n"
+        f"{script_rule(lang_hint)}\n"
+        "Urdu and Hindi sound alike: decide from the vocabulary and set \"language\" to the one actually spoken.\n"
+        + (f"Earlier parts of this video were in {earlier}; say otherwise only if this part clearly differs.\n" if earlier else "") +
+        ""
         "Rules:\n"
         "- start/end are real seconds from the start of THIS audio. Never invent dialogue or timestamps; if you are not "
         "sure a line was spoken, leave it out.\n"
@@ -98,12 +103,16 @@ def _diarize_prompt(dur, roster, lang_hint):
         '"confidence": 0.9, "kind": "speech"}]}')
 
 
-def _check_diarize(raw):
+def _check_diarize(raw, lang_hint=""):
     if not isinstance(raw, dict):
         raise ResponseInvalid("expected a JSON object")
     segs, bad = validate_items(raw.get("segments") or [], RawSegment, "segments")
     spk, _ = validate_items(raw.get("speakers") or [], SpeakerInfo, "speakers", min_ok=0)
-    return dict(language=str(raw.get("language") or "").strip(), speakers=spk, segments=segs, dropped=len(bad))
+    language = str(raw.get("language") or "").strip()
+    why = wrong_script([s.text for s in segs if s.kind == "speech"], lang_hint or language, per_line=False)
+    if why:
+        raise ResponseInvalid(f"transcript in the wrong script ({why})")
+    return dict(language=language, speakers=spk, segments=segs, dropped=len(bad))
 
 
 def transcribe(gem, src, work: Path, total, lang_hint="") -> dict:
@@ -114,20 +123,24 @@ def transcribe(gem, src, work: Path, total, lang_hint="") -> dict:
         sh(["ffmpeg", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", wav])   # a copy: the original is never touched
     sil_all = silence_intervals(wav, noise_db=-50, min_dur=0.3)
     chunks = plan_chunks(total, silence_intervals(wav, noise_db=-35, min_dur=0.4))
-    roster, segments, lang, dropped_invalid = {}, [], lang_hint, 0
+    roster, segments, spoken, dropped_invalid = {}, [], {}, 0
     cdir = work / "1_chunks"
     cdir.mkdir(exist_ok=True)
 
     for i, (s, e) in enumerate(chunks):
         def work_one(s=s, e=e, i=i):
             mp3 = chunk_mp3(src, s, e, cdir / f"{i:02d}.mp3")
-            out = ask(gem, [types.Part.from_bytes(data=mp3, mime_type="audio/mp3"), _diarize_prompt(e - s, roster, lang)],
-                      _check_diarize, "diarize")
+            earlier = "" if lang_hint or not spoken else max(spoken, key=spoken.get)
+            out = ask(gem, [types.Part.from_bytes(data=mp3, mime_type="audio/mp3"),
+                            _diarize_prompt(e - s, roster, lang_hint, earlier)],
+                      lambda raw: _check_diarize(raw, lang_hint), "diarize")
             return dict(start=s, end=e, language=out["language"], dropped=out["dropped"],
                         speakers=[x.model_dump() for x in out["speakers"]],
                         segments=[x.model_dump() for x in out["segments"]])
         res = cached(cdir / f"{i:02d}.json", work_one)
-        lang = lang or res["language"]
+        if res["language"]:       # weighted by how much was said, so a short intro cannot decide for the whole video
+            spoken[res["language"]] = spoken.get(res["language"], 0.0) + sum(
+                x["end"] - x["start"] for x in res["segments"] if x["kind"] == "speech")
         dropped_invalid += res["dropped"]
         for sp in res["speakers"]:
             cur = roster.setdefault(sp["speaker_id"], sp)
@@ -155,6 +168,8 @@ def transcribe(gem, src, work: Path, total, lang_hint="") -> dict:
         sg["segment_id"] = f"SEG_{n:03d}"
     log.info("transcript: %d segments (%d speech), %d speakers, %d dropped as silent, %d invalid items",
              len(kept), sum(1 for k in kept if k["kind"] == "speech"), len(roster), len(dropped), dropped_invalid)
+    lang = lang_hint or (max(spoken, key=spoken.get) if spoken else "")
+    lang = NAMES.get(code_of(lang), lang)
     return dict(language=lang, speakers=roster, segments=kept, dropped=dropped, invalid_items=dropped_invalid,
                 chunks=[[s, e] for s, e in chunks])
 

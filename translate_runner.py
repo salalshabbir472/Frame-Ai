@@ -4,13 +4,14 @@ from pathlib import Path
 
 from google.genai import types
 from googleapiclient.http import MediaInMemoryUpload
-from config import VideoConfig
+from config import VideoConfig, csv
+from autodub_analyze import ask
+from autodub_models import ResponseInvalid
+from dub_lang import NAMES, code_of, one_model, script_rule, voice_style, wrong_script
 from gemini_client import QuotaExhausted
 from tts import TTS_CACHE, cache_key
 
 log = logging.getLogger("translate")
-NAMES = dict(ur="Urdu", hi="Hindi", en="English", ar="Arabic", es="Spanish", fr="French", de="German",
-             pt="Portuguese", id="Indonesian", bn="Bengali", ru="Russian")
 WORDING = dict(everyday="everyday spoken language; keep common technical English words",
                pure="pure language, avoid borrowed words", formal="formal and polite", kids="very simple, for children")
 
@@ -63,11 +64,27 @@ def listen(gem, src, s, e, lang, job, work):
     sh(["ffmpeg", "-y", "-ss", s, "-t", e - s, "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", mp3])
     vo = job["voice"]
     short = " Keep each translation short enough to be spoken in the same time." if vo.get("timing") == "shorten" else ""
-    prompt = (f"Transcribe the speech in this audio and translate it into {NAMES[lang]}. Style: "
+    spoken = NAMES.get(code_of(job.get("sourceLanguage")), "")
+    prompt = (f"Transcribe the speech in this audio{f' (it is spoken in {spoken})' if spoken else ''} and translate it "
+              f"into {NAMES[lang]}. {script_rule(spoken)} For the translation: {script_rule(lang)} "
+              "Urdu and Hindi sound alike: decide from the vocabulary which one is spoken. Style: "
               f"{WORDING.get(vo.get('wording'), WORDING['everyday'])}.{short} Never translate these words: "
-              f"{job.get('glossary') or 'none'}. User notes: {job.get('notes') or 'none'}. Return only a JSON list of "
-              '{"start": seconds, "end": seconds, "original": "...", "text": "translation"}, one per sentence, in order.')
-    raw = gem.json([types.Part.from_bytes(data=mp3.read_bytes(), mime_type="audio/mp3"), prompt], task="analyze")
+              f"{job.get('glossary') or 'none'}. User notes: {job.get('notes') or 'none'}. Return only JSON "
+              '{"language": "spoken language", "lines": [{"start": seconds, "end": seconds, "original": "...", '
+              '"text": "translation"}]}, one line per sentence, in order.')
+
+    def check(raw):
+        heard = spoken or (str(raw.get("language") or "") if isinstance(raw, dict) else "")
+        rows = raw.get("lines") if isinstance(raw, dict) else raw
+        if not isinstance(rows, list) or not all(isinstance(r, dict) and "start" in r and "end" in r for r in rows):
+            raise ResponseInvalid("expected a list of timed lines")
+        why = (wrong_script([str(r.get("original") or "") for r in rows], heard, per_line=False)
+               or wrong_script([str(r.get("text") or "") for r in rows], lang))
+        if why:
+            raise ResponseInvalid(f"wrong script ({why})")
+        return rows
+
+    raw = ask(gem, [types.Part.from_bytes(data=mp3.read_bytes(), mime_type="audio/mp3"), prompt], check, "listen")
     blocks = []
     for c in sorted(raw, key=lambda c: float(c["start"])):
         a, b = max(0.0, float(c["start"])), min(e - s, float(c["end"]))
@@ -143,8 +160,10 @@ def write_ass(path, job, cues, banner, total, w, h):
     path.write_text(out, encoding="utf-8")
 
 
-def render(gem, tts, cfg, job, src, segs, lang, banner, work, final, size):
-    pieces, cues, t = [], [], 0.0
+def render(gem, tts, cfg, job, src, segs, lang, banner, work, final, size, heard=None):
+    """-> (srt text, script text). `heard` keeps what was already transcribed, so a TTS restart does not ask again."""
+    heard = {} if heard is None else heard
+    pieces, cues, script, t = [], [], [], 0.0
 
     def add(s, e, dub=None):
         nonlocal t
@@ -161,7 +180,11 @@ def render(gem, tts, cfg, job, src, segs, lang, banner, work, final, size):
         s = start
         while s < end - 0.1:                      # 5 minute chunks keep the timestamps accurate
             e = min(end, s + 300)
-            blocks = listen(gem, src, s, e, lang, job, work)
+            if (s, e) not in heard:
+                heard[(s, e)] = listen(gem, src, s, e, lang, job, work)
+            blocks = heard[(s, e)]
+            script += [f"[{stamp(s + float(c['start']))}]\n{c.get('original', '')}\n{c['text']}\n"
+                       for b in blocks for c in b["cues"]]
             if not blocks:
                 add(s, e)
             elif blocks[0]["start"] > 0.05:
@@ -189,7 +212,8 @@ def render(gem, tts, cfg, job, src, segs, lang, banner, work, final, size):
             "-crf", "20", "-c:a", "copy", final.name], cwd=work)
     else:
         (work / "joined.mp4").rename(final)
-    return "".join(f"{i}\n{stamp(a)} --> {stamp(z)}\n{x}\n\n" for i, (a, z, x) in enumerate(cues, 1))
+    srt = "".join(f"{i}\n{stamp(a)} --> {stamp(z)}\n{x}\n\n" for i, (a, z, x) in enumerate(cues, 1))
+    return srt, "\n".join(script)
 
 
 def meta_text(gem, job, lang):
@@ -201,7 +225,7 @@ def meta_text(gem, job, lang):
     if not want:
         return {}
     return gem.json(f"Translate the values of this JSON into {NAMES[lang]}. Keep the keys, links and these words: "
-                    f"{job.get('glossary') or 'none'}. Return JSON only.\n{json.dumps(want, ensure_ascii=False)}", task="analyze")
+                    f"{job.get('glossary') or 'none'}. {script_rule(lang)} Return JSON only.\n{json.dumps(want, ensure_ascii=False)}", task="analyze")
 
 
 def save(dr, fid, job):
@@ -237,10 +261,22 @@ def run_job(dr, gem, tts, models, job, folder):
             part = work / f"{lang}-{n}"
             part.mkdir()
             final = part / "final.mp4"
-            srt = render(gem, tts, cfg, job, src, segs, lang, banner, part, final, (w, h))
+            heard = {}
+
+            def attempt(model):
+                for old in part.glob("p*.mp4"):
+                    old.unlink()
+                c = VideoConfig(topic="translate", **{**models, "voice": cfg.voice, "tts_engine": "gemini",
+                                                      "tts_style": voice_style(vo.get("tone"), lang), "tts_models": model})
+                return render(gem, tts, c, job, src, segs, lang, banner, part, final, (w, h), heard)
+
+            srt, script = one_model(csv(cfg.tts_models), attempt, QuotaExhausted)
             clean = re.sub(r'[\\/:*?"<>|]+', " ", name).strip()[:120]
             base = f"{clean} [{lang}]"
             job["outputs"].append(dict(name=base, link=dr.upload(final, base + ".mp4", dest)))
+            if script:                       # always kept, also with captions off: what was heard and what was said
+                (part / "script.txt").write_text(script, encoding="utf-8")
+                job["outputs"].append(dict(name=f"Script: {base}", link=dr.upload(part / "script.txt", base + " script.txt", dest)))
             if job["captions"].get("srt") and job["captions"]["mode"] != "off" and srt:
                 (part / "c.srt").write_text(srt, encoding="utf-8")
                 job["outputs"].append(dict(name=base + " .srt", link=dr.upload(part / "c.srt", base + ".srt", dest)))

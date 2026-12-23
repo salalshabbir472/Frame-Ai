@@ -44,6 +44,7 @@ TASKS = {
     "route": "medium",    # stage 4b: Remotion or Manim for each scene
     "analyze": "light",   # stage 3: concepts / key points
     "diarize": "medium",       # auto-dub: who says what, with real timestamps (audio input)
+    "listen": "medium",        # single-voice dub: transcribe + translate (audio input)
     "vision": "medium",        # auto-dub: which speaker is the visible person (video input)
     "dub_translate": "medium", # auto-dub: dialogue translation / shortening
 }
@@ -61,7 +62,7 @@ TIER_ORDER = {
 # quota the run stops with QuotaExhausted and resumes later (the script is saved after every
 # batch) instead of quietly writing the narration with the weakest models.
 # Remove a task from this set to get the normal fallback back.
-NO_LITE = {"plan", "write"}
+NO_LITE = {"plan", "write", "diarize", "listen", "dub_translate"}
 
 
 def _dedupe(*lists):

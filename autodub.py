@@ -43,9 +43,12 @@ from autodub_dub import (lang_code, lang_name, mix_and_mux, synthesize, translat
 from autodub_models import (OFF_SCREEN, SCHEMA_VERSION, UNKNOWN, overlap, sim)
 from autodub_voices import assign_voices, catalog
 from config import cached, load_json, save_json
+from dub_lang import NAMES, code_of
 from gemini_client import QuotaExhausted
 
 log = logging.getLogger("autodub")
+
+PROMPT_VERSION = 2          # raise it when a prompt changes, so old saved analysis / translations are rebuilt
 
 DEFAULTS = dict(
     source="",              # source language name/code; "" = what Gemini hears
@@ -241,11 +244,20 @@ def dub_video(gem, tts, src, work, final, target, models=None, on_stage=None, **
         raise NoSpeech("This video has no audio track, so there is nothing to dub.")
     total = info["duration"]
 
+    source = NAMES.get(code_of(opts["source"]), opts["source"])
+    want = dict(prompts=PROMPT_VERSION, source=source)
+    if load_json(work / "analysis.json") != want:      # made with other prompts or another spoken language
+        for name in ("1_transcript.json", "2_mapping.json", "3_characters.json"):
+            (work / name).unlink(missing_ok=True)
+        for name in ("1_chunks", "2_vision"):
+            shutil.rmtree(work / name, ignore_errors=True)
+        save_json(work / "analysis.json", want)
+
     stage(work, "transcribing", on_stage)
-    transcript = cached(work / "1_transcript.json", lambda: transcribe(gem, src, work, total, opts["source"]))
+    transcript = cached(work / "1_transcript.json", lambda: transcribe(gem, src, work, total, source))
     if not any(s["kind"] == "speech" for s in transcript["segments"]):
         raise NoSpeech("No speech was found in this video.")
-    src_lang = opts["source"] or transcript["language"] or "the original language"
+    src_lang = source or transcript["language"] or "the original language"
 
     stage(work, "matching speakers to people on screen", on_stage)
     if opts["vision"]:
@@ -299,7 +311,7 @@ def dub_video(gem, tts, src, work, final, target, models=None, on_stage=None, **
     stage(work, f"translating to {tgt}", on_stage)
     speaker_char = {s: dict(name=c["name"], gender=c["gender"]) for c in chars for s in c["speaker_ids"]}
     speech = [d for d in dialogues if d["kind"] == "speech"]
-    tkey = sig([tgt, src_lang, opts["glossary"], opts["notes"], opts["wording"], [(d["segment_id"], d["original_text"]) for d in speech]])
+    tkey = sig([PROMPT_VERSION, tgt, src_lang, opts["glossary"], opts["notes"], opts["wording"], [(d["segment_id"], d["original_text"]) for d in speech]])
     tr = load_json(work / f"4_translation_{tcode}.json")
     if not tr or tr.get("sig") != tkey:
         tr = dict(sig=tkey, text=translate(gem, speech, speaker_char, src_lang, tgt, opts["glossary"], opts["notes"], opts["wording"]))
@@ -359,6 +371,8 @@ def job_options(job: dict) -> dict:
     for k in ("vision", "voice_map", "max_tempo", "max_extend", "shorten", "source", "edits", "name_characters"):
         if k in ad:
             o[k] = ad[k]
+    if job.get("sourceLanguage"):       # the frontend's "Spoken language in the video"
+        o["source"] = job["sourceLanguage"]
     if "voiceMap" in ad:
         o["voice_map"] = ad["voiceMap"]
     return o

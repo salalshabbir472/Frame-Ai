@@ -28,15 +28,13 @@ import numpy as np
 
 from autodub_analyze import ask, sh
 from autodub_models import ResponseInvalid
-from config import VideoConfig, duration, run
+from config import VideoConfig, csv, duration, run
+from dub_lang import NAMES as LANG_NAMES, one_model, script_rule, voice_style, wrong_script
 from gemini_client import QuotaExhausted
 from tts import TTS_CACHE, cache_key
 
 log = logging.getLogger("autodub")
 
-LANG_NAMES = dict(ur="Urdu", hi="Hindi", en="English", ar="Arabic", es="Spanish", fr="French", de="German",
-                  pt="Portuguese", id="Indonesian", bn="Bengali", ru="Russian", tr="Turkish", it="Italian",
-                  ja="Japanese", ko="Korean", zh="Chinese", fa="Persian", pa="Punjabi")
 CPS = dict(en=15.0, ur=13.0, hi=13.0, ar=13.0, es=16.0, fr=16.0, de=14.0, pt=16.0, ru=14.0, tr=14.0)   # speakable chars / second
 WORDING = dict(everyday="everyday spoken language; keep common technical English words", pure="pure language, avoid borrowed words",
                formal="formal and polite", kids="very simple, for children")
@@ -66,6 +64,7 @@ def max_chars(seconds: float, tgt: str) -> int:
 def _translate_prompt(batch, context, src, tgt, glossary, notes, wording):
     return (f"Translate this dialogue from {src} into {lang_name(tgt)} for DUBBING (it will be spoken by voice actors over the "
             f"original video). Style: {WORDING.get(wording, WORDING['everyday'])}.\n"
+            f"{script_rule(tgt)}\n"
             "Rules: keep the meaning, personality and emotion of each speaker; natural spoken language, not word-for-word; "
             "respect the speaker's gender in verb forms and keep relationships consistent; keep character names and these "
             f"words untranslated: {glossary or 'none'}. Each line must be speakable in about max_chars characters (its time "
@@ -96,6 +95,9 @@ def translate(gem, segments, speaker_char, src, tgt, glossary="", notes="", word
             missing = sorted(x for x in ids if not got.get(x))
             if missing:
                 raise ResponseInvalid(f"translation missing {missing[:5]}")
+            why = wrong_script([got[x] for x in ids], tgt)
+            if why:
+                raise ResponseInvalid(f"translation in the wrong script ({why})")
             return {k: got[k] for k in ids}
 
         res = ask(gem, _translate_prompt(batch, done_ctx[-4:], src, tgt, glossary, notes, wording), check, "dub_translate")
@@ -109,9 +111,12 @@ def shorten(gem, text, tgt, limit) -> str:
         t = str((raw or {}).get("text") if isinstance(raw, dict) else "").strip()
         if not t:
             raise ResponseInvalid("empty")
+        why = wrong_script([t], tgt)
+        if why:
+            raise ResponseInvalid(f"wrong script ({why})")
         return t
     return ask(gem, f"Rewrite this {lang_name(tgt)} dubbing line shorter, at most {limit} characters, same meaning, tone and "
-                    f'speaker voice, natural speech. Text: "{text}"\nReturn ONLY JSON: {{"text": "..."}}', check, "dub_translate")
+                    f'speaker voice, natural speech. {script_rule(tgt)} Text: "{text}"\nReturn ONLY JSON: {{"text": "..."}}', check, "dub_translate")
 
 
 # --------------------------------------------------------------------------- #
@@ -146,7 +151,7 @@ def _atempo(src: Path, tempo: float, out: Path):
     return out
 
 
-def synthesize(gem, tts, dialogues, characters, voices, models, tgt, work: Path, total, opts) -> list:
+def _synthesize(gem, tts, dialogues, characters, voices, models, tgt, work: Path, total, opts) -> list:
     """dialogues: speech dialogue dicts with translated_text (modified in place: tts_status, audio_*, flags).
     -> placements [{segment_id, pos, wav, out}]"""
     chars = {c["character_id"]: c for c in characters}
@@ -169,6 +174,7 @@ def synthesize(gem, tts, dialogues, characters, voices, models, tgt, work: Path,
             continue
         voice = voices[d["character_id"]]
         style = f"{ch['speaking_style']}; {d['emotion']}" if d["emotion"] != "neutral" else ch["speaking_style"]
+        style = voice_style(style, tgt)
         cfg = cfgs.setdefault((voice, style), char_cfg(models, voice, style))
         nxt = next((x for x in speech[i + 1:] if x["start"] > d["start"] + 0.05), None)
         gap = None if nxt is None else nxt["start"] - d["start"] - 0.08
@@ -212,6 +218,19 @@ def synthesize(gem, tts, dialogues, characters, voices, models, tgt, work: Path,
             log.error("TTS failed for %s: %s", d["segment_id"], str(e)[:200])
             d.update(tts_status="failed", error=str(e)[:300])
     return placements
+
+
+def synthesize(gem, tts, dialogues, characters, voices, models, tgt, work: Path, total, opts) -> list:
+    """_synthesize() with a single TTS model for every line of this video."""
+    start = [dict(d, flags=list(d.get("flags", []))) for d in dialogues]
+
+    def attempt(model):
+        for d, before in zip(dialogues, start):       # a restart begins from the untouched lines
+            d.clear()
+            d.update(before, flags=list(before["flags"]))
+        return _synthesize(gem, tts, dialogues, characters, voices, {**models, "tts_models": model}, tgt, work, total, opts)
+
+    return one_model(csv(char_cfg(models, "Kore", "").tts_models), attempt, QuotaExhausted)
 
 
 # --------------------------------------------------------------------------- #
