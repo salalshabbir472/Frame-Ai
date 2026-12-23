@@ -60,9 +60,9 @@ class FakeGem:
             return [dict(speaker_id="Speaker_01", name="Sarah", description="A woman in a red jacket", speaking_style="warm, calm")]
         if task == "dub_translate":
             if "Rewrite this" in text:
-                return {"text": "y" * 200 if self.stubborn else "y" * 30}
+                return {"text": "ی" * 200 if self.stubborn else "ی" * 30}
             ids = [x["id"] for x in json.loads(text.split("Lines: ")[1].split("\nReturn ONLY")[0])]
-            return [dict(id=i, text=("x" * 120 if (self.long_line and i == "SEG_002") else f"T-{i} translated")) for i in ids]
+            return [dict(id=i, text=("ک" * 120 if (self.long_line and i == "SEG_002") else f"یہ ترجمہ شدہ سطر ہے {i[-3:]}")) for i in ids]
         raise AssertionError(f"unexpected task {task}")
 
 
@@ -219,6 +219,29 @@ def test_visual_aggregation():
     assert none["Speaker_09"]["kind"] == "UNKNOWN" and none["Speaker_09"]["status"] == "unresolved"
 
 
+def test_wrong_script_is_rejected():
+    from dub_lang import code_of, voice_style, wrong_script
+    assert code_of("Urdu (Pakistan)") == "ur" and code_of("ur-PK") == "ur" and code_of("Klingon") == ""
+    assert wrong_script(["aap kaise hain"], "ur") and wrong_script(["आप कैसे हैं"], "Urdu")
+    assert not wrong_script(["آپ کیسے ہیں"], "ur") and not wrong_script(["OK", "یہ machine learning ہے"], "ur")
+    english = ["آج ہم سونے کی قیمت پر بات کریں گے", "let us begin now"]
+    assert wrong_script(english, "ur") and not wrong_script(english, "ur", per_line=False)
+    assert voice_style("match the original speaker", "ur").startswith("natural conversational Pakistani Urdu")
+
+
+def test_one_tts_model_per_video():
+    from dub_lang import one_model
+    from gemini_client import QuotaExhausted
+    seen = []
+
+    def work(model):
+        seen.append(model)
+        if model == "a":
+            raise QuotaExhausted("out")
+        return model
+    assert one_model(["a", "b", "c"], work, QuotaExhausted) == "b" and seen == ["a", "b"]
+
+
 # --------------------------------------------------------------------------- #
 # end to end (needs ffmpeg)
 # --------------------------------------------------------------------------- #
@@ -279,7 +302,7 @@ def test_too_long_line_is_shortened_not_cut_and_flagged_when_it_cannot_be():
         res, _, _ = run_e2e(tmp, gem=FakeGem(long_line=True))
         m = json.loads(Path(res["master"]).read_text(encoding="utf-8"))
         s2 = next(x for x in m["dialogues"] if x["segment_id"] == "SEG_002")
-        assert "shortened" in s2["flags"] and s2["translated_text"] == "y" * 30 and s2["translated_text_before_shortening"] == "x" * 120
+        assert "shortened" in s2["flags"] and s2["translated_text"] == "ی" * 30 and s2["translated_text_before_shortening"] == "ک" * 120
         assert s2["original_text"] == "Night fell over the town."       # original untouched
     with tempfile.TemporaryDirectory() as tmp:
         setup(tmp)
@@ -287,7 +310,7 @@ def test_too_long_line_is_shortened_not_cut_and_flagged_when_it_cannot_be():
         m = json.loads(Path(res["master"]).read_text(encoding="utf-8"))
         s2 = next(x for x in m["dialogues"] if x["segment_id"] == "SEG_002")
         assert "shortened" not in s2["flags"] and "overflow" in s2["flags"] and s2["overflow"] > 0   # flagged, words kept
-        assert s2["translated_text"] == "x" * 120
+        assert s2["translated_text"] == "ک" * 120
         rep = json.loads(Path(res["report"]).read_text(encoding="utf-8"))
         assert [x["segment_id"] for x in rep["segments_needing_review"]] == ["SEG_002"]
 
@@ -426,6 +449,10 @@ def test_frontend_job_clips_captions_and_corrections_survive_a_fresh_run():
         assert gem.calls.count("diarize") == asked                                # analysis came back from Drive
         assert again["dialogues"][0]["translated_text"] == "my own line"
         assert ("Sulafat", "my own line") in tts.calls
+
+        job.update(sourceLanguage="en")                                          # the frontend's choice reaches Gemini
+        _, chosen = run()
+        assert chosen["languages"]["source"] == "English" and gem.calls.count("diarize") == asked + 1
 
         job.update(output="separate", autodub=dict(enabled=True, edits={}))       # the clip is cut out, then dubbed
         job["parts"] = [dict(start=0, end=10, title="First")]
