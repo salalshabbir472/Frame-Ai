@@ -61,7 +61,9 @@ jobs:
           # REFRESH_TOKEN is per client (frontend > Control room > Connect backend).
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
-        run: python drive_runner.py
+          FRAME_URL: ${{ secrets.FRAME_URL }}
+          BACKEND_KEY: ${{ secrets.BACKEND_KEY }}
+        run: python gate.py && python drive_runner.py
 
       - uses: actions/cache/save@v4
         if: always()
