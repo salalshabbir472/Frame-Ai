@@ -45,10 +45,12 @@ from checkpoint import pack, progress, unpack            # noqa: E402
 from config import DEFAULT_TTS_MODELS, VideoConfig, csv, detect_language, normalize_aspect    # noqa: E402
 from gemini_client import Gemini, QuotaExhausted           # noqa: E402
 from pipeline import Services, make_video                  # noqa: E402
+from run_log import RunLog                                 # noqa: E402
 from scene_input import load_scenes                        # noqa: E402
 from tts import TTS                                        # noqa: E402
 
 log = logging.getLogger("edu")
+RUN_LOG = None     # set in main(): the run's log file in Drive
 
 
 RATE_REASONS = ("ratelimitexceeded", "userratelimitexceeded", "sharingratelimitexceeded")
@@ -465,6 +467,8 @@ def emergency_stop(why):
         except BaseException:  # noqa: BLE001
             log.exception("emergency save failed")
         finally:
+            if RUN_LOG:
+                RUN_LOG.finish(f"PAUSED ({why})")
             logging.shutdown()
             os._exit(0)
 
@@ -632,6 +636,9 @@ def process_project(dr, svc, gcfg, name, prow, per_turn):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S")
+    global RUN_LOG
+    RUN_LOG = RunLog()
+    logging.getLogger().addHandler(RUN_LOG)
     dr = Drive()
     threading.Thread(target=watchdog, daemon=True).start()
     for sig in (signal.SIGTERM, signal.SIGINT):      # "Cancel workflow": save what is built before GitHub kills the runner
@@ -639,6 +646,10 @@ def main():
     root_id = os.environ.get("FRAME_ROOT_ID") or (dr.find("Frame AI", mime=FOLDER) or {}).get("id")
     if not root_id:
         sys.exit("Folder 'Frame AI' not visible. Wrong Google account / client id?")
+    try:
+        RUN_LOG.start(Drive(), dr.folder("Logs", root_id))
+    except Exception as e:  # noqa: BLE001 - no log file is better than no video
+        log.warning("run log is off: %s", str(e)[:150])
     cfg_dir = (dr.find("Application Config", root_id, FOLDER) or dr.find("Application Config", mime=FOLDER))
     if not cfg_dir:
         sys.exit("'Application Config' folder not found")
@@ -653,6 +664,7 @@ def main():
     tts_keys = klist(keys.get("tts")) or gem_keys
     if not gem_keys:
         sys.exit("keys.gemini is empty in frame_config.json")
+    RUN_LOG.hide(*gem_keys, *tts_keys, *cloud)
     for k in set(gem_keys + tts_keys + cloud):
         print(f"::add-mask::{k}")
 
@@ -718,4 +730,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:
+        if RUN_LOG and e.code not in (None, 0):
+            log.error("%s", e.code)
+            RUN_LOG.finish("FAILED")
+        raise
+    except BaseException:
+        log.exception("run crashed")
+        if RUN_LOG:
+            RUN_LOG.finish("FAILED")
+        raise
