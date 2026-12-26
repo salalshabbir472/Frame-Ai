@@ -113,20 +113,20 @@ def make_video(cfg: VideoConfig, services: Services | None = None) -> Path:
         cfg.research_notes = ""
         if cfg.web_research:   # required, never skipped: a failed search fails the video
             cfg.research_notes = stage_research(gem, cfg, work)["notes"]
-        log.info("[1/6] Script")
+        log.info("⏳ Step 1/6: writing the script")
         write = {"script": stage_script_text, "source": stage_script_source}.get(cfg.input_type, stage_script)   # own script: split it, never rewrite it
         script = cached(work / "1_script.json", lambda: write(gem, cfg, work))
-        log.info("[2/6] Narration audio + sentence timeline")
+        log.info("⏳ Step 2/6: creating the voice-over")
         audio = stage_audio(tts, cfg, script, work)
-        log.info("[3/6] Concepts, examples, key points, visuals")
+        log.info("⏳ Step 3/6: planning key points and visuals")
         analysis = cached(work / "3_analysis.json", lambda: stage_analyze(gem, cfg, script))
-        log.info("[4/6] Visual spec (steps pinned to spoken sentences) + engine choice per scene")
+        log.info("⏳ Step 4/6: designing each scene")
         spec = cached(work / "4_manim_spec.json", lambda: stage_spec(gem, cfg, script, audio, analysis))
         env = Env(cfg)                                   # checks Node / Manim, installs Remotion on the first run
         route = stage_route(gem, cfg, spec, env, work)   # Remotion is preferred; Manim only for real math plots
-        log.info("[5/6] Code + render (Remotion / Manim per scene, with fallback)")
+        log.info("⏳ Step 5/6: animating the scenes (the longest step)")
         clips = stage_visuals(gem, cfg, spec, route, env, work)
-        log.info("[6/6] Sync + assemble")
+        log.info("⏳ Step 6/6: joining voice and video")
         final = Path(cfg.output_dir) / f"{cfg.slug}.mp4"
         stage_assemble(cfg, script, spec, audio, clips, work, final)
         if script.get("scene_plan"):       # what happened to the user's storyboard: kept / added / dropped / own file used or not

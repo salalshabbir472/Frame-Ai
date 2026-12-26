@@ -32,6 +32,7 @@ class RunLog(logging.Handler):
         self.name = f"run-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.log"
         self.state, self.done = "RUNNING", threading.Event()
         self.saving = threading.Lock()
+        self.wake = threading.Event()      # a new step or an error: save soon, not in 2 minutes
         for k in ("GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "BACKEND_KEY"):
             self.hide(os.environ.get(k))
 
@@ -49,6 +50,8 @@ class RunLog(logging.Handler):
         except Exception:  # noqa: BLE001
             return
         self.text = (self.text + line)[-MAX_CHARS:]       # handler lock is held by logging
+        if record.levelno >= logging.ERROR or str(record.msg)[:1] in "▶⏳✅❌⚠":
+            self.wake.set()
 
     def start(self, drive, folder):
         """drive must be its own connection: the Google client is not safe to share between threads."""
@@ -59,7 +62,11 @@ class RunLog(logging.Handler):
         atexit.register(self.finish)
 
     def _loop(self):
-        while not self.done.wait(EVERY):
+        while not self.done.is_set():
+            self.wake.wait(EVERY)
+            if self.done.wait(10):          # at most one save every 10 seconds
+                return
+            self.wake.clear()
             self.flush_to_drive()
 
     def flush_to_drive(self):
@@ -94,4 +101,5 @@ class RunLog(logging.Handler):
             return
         self.done.set()
         self.state = state
+        self.wake.set()
         self.flush_to_drive()

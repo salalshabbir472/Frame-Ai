@@ -444,16 +444,18 @@ def run_waiting(dr, gem, tts, models, root, deadline):
                 save(dr, f["id"], job)
                 return
             job.update(status="In Process", error="")
+            log.info("▶ Translating a video")
             save(dr, f["id"], job)
             run_job(dr, gem, tts, models, job, folder)
             job["status"] = "Completed"
+            log.info("✅ Translation ready")
             multiuser.report("done", key)
         except QuotaExhausted:
             job.update(status="Waiting", error="API quota used up; it will continue on the next run.")
             save(dr, f["id"], job)
             return
         except Exception as e:  # noqa: BLE001 - one broken job must not stop the others
-            log.exception("translate job %s failed", f["name"])
+            log.exception("❌ Translation failed (%s)", f["name"])
             if not job:          # could not even read it: leave the file as it is
                 continue
             job.update(status="Failed", error=str(e)[:400])

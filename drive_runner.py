@@ -448,6 +448,19 @@ def drop_checkpoint(dr, pfolder, slug):
         log.debug("checkpoint not removed: %s", e)
 
 
+def plain_reason(e):
+    """One line a user can act on; the technical detail stays in the lines below it."""
+    s = f"{type(e).__name__} {e}".lower()
+    for words, text in ((("quotaexhausted", "resource_exhausted", "429"), "Your Gemini key has used up its free limit. It continues on the next run, or add another key in Control room."),
+                        (("api key not valid", "api_key_invalid", "permission_denied"), "A Gemini key is wrong or blocked. Check the keys in Control room."),
+                        (("storagequota", "storage quota"), "Your Google Drive is full. Free some space and set the video to Waiting again."),
+                        (("timed out", "timeout"), "A step took too long. Set the video to Waiting to try again."),
+                        (("research",), "The web search step failed. Try again later.")):
+        if any(w in s for w in words):
+            return text
+    return "Something went wrong. Press 'Report this error' so the admin can check it."
+
+
 def pause_note(saved, why):
     return f"{GH_TAG} {why}; " + (f"progress saved ({saved}), continues next run" if saved else "no checkpoint saved, restarts next run")
 
@@ -571,7 +584,7 @@ def process_project(dr, svc, gcfg, name, prow, per_turn):
             todo.append((rn, row))
     if per_turn > 0:
         todo = todo[:per_turn]
-    log.info("[%s] %d video(s) to make", name, len(todo))
+    log.info("[%s] %d video(s) waiting", name, len(todo))
 
     for rn, row in todo:
         if (time.time() - T0) / 60 > MAX_MIN:
@@ -581,7 +594,7 @@ def process_project(dr, svc, gcfg, name, prow, per_turn):
         key = multiuser.key_of(sheet_id, title, row.get("topic / prompt", ""))
         allowed, why = multiuser.claim(key)
         if not allowed:       # the row stays Waiting and is built when the limit allows
-            log.warning("[%s] #%d %s not built: %s", name, rn - 1, title, why)
+            log.warning("⚠ Not built: %s. %s", title, why)
             table.update(rn, {"Status": "Waiting", "Notes": f"{GH_TAG} {why}"[:300], "Updated": now()})
             return "limit"
         table.update(rn, {"Status": "In Process", "Notes": f"{GH_TAG} started {now()}", "Updated": now()})
@@ -593,7 +606,7 @@ def process_project(dr, svc, gcfg, name, prow, per_turn):
             if cap:
                 data["minutes"] = min(float(data.get("minutes") or cap), float(cap))
             cfg = VideoConfig(**data)
-            log.info("[%s] #%d %s (%s)", name, rn - 1, title, {"script": "own script", "source": "source text (" + cfg.source_mode + ")"}.get(cfg.input_type, "prompt"))
+            log.info("▶ Building video: [%s] #%d %s (%s)", name, rn - 1, title, {"script": "own script", "source": "source text (" + cfg.source_mode + ")"}.get(cfg.input_type, "prompt"))
             resumed = restore_checkpoint(dr, pfolder, cfg.slug)      # an earlier run stopped half-way: continue from there
             if resumed:
                 log.info("[%s] #%d continuing from checkpoint: %s", name, rn - 1, resumed)
@@ -626,6 +639,7 @@ def process_project(dr, svc, gcfg, name, prow, per_turn):
             multiuser.report("done", key)
             table.update(rn, {"Status": "Completed", "Output Link": link, "Captions Link": caps, "Notes": note, "Updated": now()})
             dr.log_row(sheet_id, "Video saved", title)
+            log.info("✅ Video ready: %s (saved in your Drive)", title)
             drop_checkpoint(dr, pfolder, cfg.slug)           # finished: the half-way zip is not needed any more
             shutil.rmtree(Path("build") / cfg.slug, ignore_errors=True)
             Path(final).unlink(missing_ok=True)
@@ -637,12 +651,12 @@ def process_project(dr, svc, gcfg, name, prow, per_turn):
             saved = save_checkpoint(dr, pfolder, cfg.slug) if cfg else ""
             table.update(rn, {"Status": "Waiting", "Notes": pause_note(saved, "quota"), "Updated": now()})
             dr.log_row(sheet_id, "Build paused", f"{title}: quota, {saved or 'no checkpoint'}")
-            log.error("%s", e)
+            log.error("❌ Paused: %s. %s", title, plain_reason(e))
             return "quota"
         except Exception as e:  # noqa: BLE001
             with LOCK:
                 CURRENT.clear()
-            log.exception("video failed: %s", title)
+            log.exception("❌ Video failed: %s. %s", title, plain_reason(e))
             multiuser.report("release", key)      # a failed video does not count
             saved = save_checkpoint(dr, pfolder, cfg.slug) if cfg else ""     # set the row back to Waiting and it continues
             note = f"{GH_TAG} {str(e)[:200]}" + (f" | progress saved ({saved}); set Waiting to continue" if saved else "")
