@@ -46,6 +46,7 @@ from config import DEFAULT_TTS_MODELS, VideoConfig, csv, detect_language, normal
 from gemini_client import Gemini, QuotaExhausted           # noqa: E402
 from pipeline import Services, make_video                  # noqa: E402
 from run_log import RunLog                                 # noqa: E402
+import multiuser                                           # noqa: E402
 from scene_input import load_scenes                        # noqa: E402
 from tts import TTS                                        # noqa: E402
 
@@ -87,7 +88,7 @@ MAX_MIN = float(os.environ.get("MAX_RUN_MINUTES", "300"))   # don't START a new 
 HARD_STOP_MIN = float(os.environ.get("HARD_STOP_MINUTES", "330"))     # a video still running now is zipped and paused
 CKPT_EVERY_MIN = float(os.environ.get("CHECKPOINT_EVERY_MINUTES", "40"))   # safety copy while a video builds (0 = off)
 CKPT_DIR = "Checkpoints"
-T0 = time.time()
+T0 = float(os.environ.get("RUN_T0") or time.time())     # shared by all users of one run
 
 FIELD_TYPES = {f.name: str(f.type) for f in fields(VideoConfig)}
 LANG = {"english": "en", "en": "en", "urdu": "ur", "ur": "ur", "اردو": "ur"}
@@ -515,6 +516,11 @@ def fetch_scene_files(dr, cfg):
     todo = [c for c in cfg.custom_scenes if c.get("source") == "file"]
     if not todo:
         return
+    if multiuser.job().get("shared"):
+        for c in todo:
+            c["local_path"] = ""
+        log.warning("  own scene files are off on a shared backend; Frame builds those scenes from their description")
+        return
     dest = Path("build") / cfg.slug / "scene_files"
     dest.mkdir(parents=True, exist_ok=True)
     for c in todo:
@@ -572,11 +578,21 @@ def process_project(dr, svc, gcfg, name, prow, per_turn):
             log.info("time budget used, remaining videos wait for the next run")
             return "budget"
         title = row.get("video title") or f"video-{rn}"
+        key = multiuser.key_of(sheet_id, title, row.get("topic / prompt", ""))
+        allowed, why = multiuser.claim(key)
+        if not allowed:       # the row stays Waiting and is built when the limit allows
+            log.warning("[%s] #%d %s not built: %s", name, rn - 1, title, why)
+            table.update(rn, {"Status": "Waiting", "Notes": f"{GH_TAG} {why}"[:300], "Updated": now()})
+            return "limit"
         table.update(rn, {"Status": "In Process", "Notes": f"{GH_TAG} started {now()}", "Updated": now()})
         dr.log_row(sheet_id, "Build started", title)
         cfg = None
         try:
-            cfg = VideoConfig(**build_job(gcfg, pcfg, row))
+            data = build_job(gcfg, pcfg, row)
+            cap = multiuser.job().get("max_minutes")
+            if cap:
+                data["minutes"] = min(float(data.get("minutes") or cap), float(cap))
+            cfg = VideoConfig(**data)
             log.info("[%s] #%d %s (%s)", name, rn - 1, title, {"script": "own script", "source": "source text (" + cfg.source_mode + ")"}.get(cfg.input_type, "prompt"))
             resumed = restore_checkpoint(dr, pfolder, cfg.slug)      # an earlier run stopped half-way: continue from there
             if resumed:
@@ -607,6 +623,7 @@ def process_project(dr, svc, gcfg, name, prow, per_turn):
                     dr.upload(rep_file, safe_name(title) + ".scenes.json", out)
                 except Exception as e:  # noqa: BLE001   the video is already saved: a report hiccup must not fail it
                     log.warning("[%s] #%d scene report was not saved: %s", name, rn - 1, str(e)[:150])
+            multiuser.report("done", key)
             table.update(rn, {"Status": "Completed", "Output Link": link, "Captions Link": caps, "Notes": note, "Updated": now()})
             dr.log_row(sheet_id, "Video saved", title)
             drop_checkpoint(dr, pfolder, cfg.slug)           # finished: the half-way zip is not needed any more
@@ -626,6 +643,7 @@ def process_project(dr, svc, gcfg, name, prow, per_turn):
             with LOCK:
                 CURRENT.clear()
             log.exception("video failed: %s", title)
+            multiuser.report("release", key)      # a failed video does not count
             saved = save_checkpoint(dr, pfolder, cfg.slug) if cfg else ""     # set the row back to Waiting and it continues
             note = f"{GH_TAG} {str(e)[:200]}" + (f" | progress saved ({saved}); set Waiting to continue" if saved else "")
             table.update(rn, {"Status": "Failed", "Notes": note[:300], "Updated": now()})
@@ -636,6 +654,8 @@ def process_project(dr, svc, gcfg, name, prow, per_turn):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S")
+    if multiuser.run_for_all_users():
+        return
     global RUN_LOG
     RUN_LOG = RunLog()
     logging.getLogger().addHandler(RUN_LOG)
@@ -722,7 +742,7 @@ def main():
 
     for name, prow, per_turn in queue:
         try:
-            if process_project(dr, svc, gcfg, name, prow, per_turn) in ("quota", "budget"):
+            if process_project(dr, svc, gcfg, name, prow, per_turn) in ("quota", "budget", "limit"):
                 break
         except Exception:  # noqa: BLE001 - one broken playlist must not stop the others
             log.exception("[%s] playlist failed", name)

@@ -436,10 +436,18 @@ def run_waiting(dr, gem, tts, models, root, deadline):
             job = dr.read_json(f["id"])
             if job.get("status") not in ("Waiting", "In Process"):     # In Process = an earlier run died on it
                 continue
+            import multiuser
+            key = multiuser.key_of("translate", f["id"])
+            allowed, why = multiuser.claim(key)
+            if not allowed:
+                job.update(status="Waiting", error=why)
+                save(dr, f["id"], job)
+                return
             job.update(status="In Process", error="")
             save(dr, f["id"], job)
             run_job(dr, gem, tts, models, job, folder)
             job["status"] = "Completed"
+            multiuser.report("done", key)
         except QuotaExhausted:
             job.update(status="Waiting", error="API quota used up; it will continue on the next run.")
             save(dr, f["id"], job)
@@ -449,4 +457,5 @@ def run_waiting(dr, gem, tts, models, root, deadline):
             if not job:          # could not even read it: leave the file as it is
                 continue
             job.update(status="Failed", error=str(e)[:400])
+            multiuser.report("release", key)
         save(dr, f["id"], job)
